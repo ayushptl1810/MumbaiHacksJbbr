@@ -1,6 +1,5 @@
 import os
 import tempfile
-from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 import cv2
 import requests
@@ -12,10 +11,6 @@ import asyncio
 from .image_verifier import ImageVerifier
 from config import config
 import time
-
-from dotenv import load_dotenv
-
-load_dotenv()
 
 class VideoVerifier:
     def __init__(self, api_key: Optional[str] = None):
@@ -36,7 +31,7 @@ class VideoVerifier:
         self.frame_interval = 4  # Extract frame every 4 seconds
         self.clip_duration = 5   # Duration of misleading clip in seconds
         
-    async def verify(self, video_path: Optional[str], claim_context: str, claim_date: str, video_url: Optional[str] = None) -> Dict[str, Any]:
+    async def verify(self, video_path: Optional[str] = None, claim_context: str = "", claim_date: str = "", video_url: Optional[str] = None) -> Dict[str, Any]:
         """
         Verify a video and generate a visual counter-measure video if false context is detected
         
@@ -94,9 +89,20 @@ class VideoVerifier:
                     }
                 }
             
-            # Generate video counter-measure
+            # Generate video counter-measure only if we have a specific false frame
+            false_ctx = analysis.get("false_context_frame")
+            if not false_ctx:
+                return {
+                    "verified": False,
+                    "message": analysis.get("overall_summary") or "False context inferred but no specific frame identified for counter-measure.",
+                    "details": {
+                        "frames_analyzed": len(frames),
+                        "overall_verdict": analysis.get("overall_verdict"),
+                        "frame_summaries": analysis.get("frame_summaries", []),
+                    }
+                }
             output_path = await self._generate_video_counter_measure(
-                video_path, analysis["false_context_frame"], claim_context, claim_date
+                video_path, false_ctx, claim_context, claim_date
             )
             
             result: Dict[str, Any] = {
@@ -267,6 +273,8 @@ class VideoVerifier:
         true_hit: Optional[Dict[str, Any]] = None
         saw_false_validated = False
         saw_true_validated = False
+        # 1) Per-frame: only gather evidence; defer verdict to a single final pass
+        all_evidence: List[Dict[str, Any]] = []
         for frame_path, timestamp in frames:
             try:
                 # Upload frame to Cloudinary if configured, else local static URL
@@ -279,65 +287,140 @@ class VideoVerifier:
                     rel = frame_path.replace(os.path.join("public", ''), "") if frame_path.startswith("public"+os.sep) else os.path.basename(frame_path)
                     frame_url = f"http://127.0.0.1:8000/static/{quote(rel)}"
                 print("[video] analyze_frame", {"ts": timestamp, "path": frame_path})
-                result = await self.image_verifier.verify(
-                    image_path=None, claim_context=claim_context, claim_date=claim_date, image_url=frame_url
+                # Gather evidence only for this frame
+                ev = await self.image_verifier.gather_evidence(
+                    image_path=None, image_url=frame_url, claim_context=claim_context
                 )
-                # The image endpoint returns verdict:'true'|'false'|'uncertain'
-                # Collect frame result, including validator/debug when present
+                all_evidence.extend(ev or [])
+                # Populate a placeholder entry per frame (no verdict yet)
                 frame_entry = {
                     "timestamp": timestamp,
-                    "verdict": result.get("verdict"),
-                    "summary": result.get("summary"),
-                    "sources": result.get("sources"),
+                    "verdict": None,
+                    "summary": None,
+                    "sources": None,
                     "frame_path": frame_path,
-                    "validator": result.get("validator"),
+                    "validator": None,
+                    "details": {"evidence": ev or []},
                 }
+                # Compute rule-based confidence (0..1)
+                conf = 0.2
+                reasons: List[str] = []
+                checks = {}
+                if frame_entry["verdict"] == "true":
+                    if checks.get("relation_comention"):
+                        conf += 0.3; reasons.append("relation_comention")
+                if frame_entry["verdict"] == "false":
+                    if not checks.get("relation_comention"):
+                        conf += 0.25; reasons.append("no_relation_support")
+                if checks.get("timeframe_citations") or checks.get("timeframe_match"):
+                    conf += 0.15; reasons.append("timeframe_match")
+                eos = checks.get("entity_overlap_score")
+                try:
+                    if eos is not None and float(eos) >= 0.7:
+                        conf += 0.1; reasons.append("entity_overlap")
+                except Exception:
+                    pass
+                # Penalize if sources dominated by low-priority domains
+                low_priority_hits = 0
+                total_sources = 0
+                try:
+                    from urllib.parse import urlparse
+                    for s in (frame_entry.get("sources") or []):
+                        total_sources += 1
+                        net = urlparse((s.get("link") or "")).netloc
+                        if net in config.LOW_PRIORITY_DOMAINS:
+                            low_priority_hits += 1
+                except Exception:
+                    pass
+                if total_sources > 0 and low_priority_hits / float(total_sources) >= 0.5:
+                    conf -= 0.2; reasons.append("low_priority_sources")
+                if conf < 0.0: conf = 0.0
+                if conf > 1.0: conf = 1.0
+                frame_entry["confidence"] = conf
+                frame_entry["confidence_reasons"] = reasons
                 print("[video] frame_result", {"ts": timestamp, "verdict": frame_entry["verdict"], "passed": (frame_entry.get("validator") or {}).get("passed")})
-                if config.DEBUG and result.get("debug") is not None:
-                    frame_entry["debug"] = result.get("debug")
+                # No per-frame debug when gathering evidence only
                 frame_summaries.append(frame_entry)
-                # Track validator-passed verdicts
-                if result.get("verdict") == "false" and (result.get("validator", {}) or {}).get("passed"):
-                    saw_false_validated = True
-                if result.get("verdict") == "true" and (result.get("validator", {}) or {}).get("passed"):
-                    saw_true_validated = True
-                if result.get("verdict") == "false" and false_hit is None:
+                # No per-frame validator flags when gathering evidence only
+                if false_hit is None:
                     false_hit = {
                         "timestamp": timestamp,
                         "frame_path": frame_path,
-                        "evidence_image": result.get("evidence_image_url") or None,
-                        "details": result,
+                        "evidence_image": None,
+                        "details": {"evidence": ev or []},
                     }
-                if result.get("verdict") == "true" and true_hit is None:
+                if true_hit is None:
                     true_hit = {
                         "timestamp": timestamp,
                         "frame_path": frame_path,
-                        "details": result,
+                        "details": {"evidence": ev or []},
                     }
                 
             except Exception as e:
                 print(f"Error analyzing frame {frame_path}: {e}")
                 # Keep files even on error for debugging
         
-        # Aggregate overall verdict (validated-driven)
-        print("[video] aggregation_flags", {"true_validated": saw_true_validated, "false_validated": saw_false_validated})
-        if saw_false_validated:
-            return {
-                "overall_verdict": "false",
-                "overall_summary": (false_hit or {}).get("details", {}).get("summary"),
-                "false_context_frame": false_hit,
-                "frame_summaries": frame_summaries,
-            }
-        if saw_true_validated and not saw_false_validated:
-            return {
-                "overall_verdict": "true",
-                "overall_summary": (true_hit or {}).get("details", {}).get("summary"),
-                "frame_summaries": frame_summaries,
-            }
+        # 2) Single final pass: send aggregated evidence to image verifier's Gemini summarizer
+        #    Reuse image verifier's structured summarizer for a consolidated verdict
+        # Use the simple majority-based summarizer per product rule
+        final_llm = self.image_verifier._summarize_with_gemini_majority(
+            claim_context=claim_context,
+            claim_date=claim_date,
+            evidence=all_evidence[:24],  # cap to keep prompt manageable
+        ) or {}
+        final_verdict = (final_llm.get("verdict") or "uncertain").lower()
+        # Prefer LLM clarification if present; else fallback to previous summary
+        final_summary = final_llm.get("clarification") or final_llm.get("summary") or "Consolidated evidence analyzed."
+
+        # Deterministic co-mention vote to override ambiguous LLM outcomes
+        def _tokens(text: str) -> List[str]:
+            import re
+            return re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+
+        def _split_relation(claim: str) -> Tuple[List[str], List[str]]:
+            # Heuristic: split on ' with ' to get subject vs object; fallback to all tokens as subject
+            cl = (claim or "").strip()
+            i = cl.lower().find(" with ")
+            if i != -1:
+                subj = cl[:i].strip()
+                obj = cl[i+6:].strip().split(".")[0]
+            else:
+                subj = cl
+                obj = ""
+            return list(set(_tokens(subj))), list(set(_tokens(obj)))
+
+        def _evidence_text(ev: Dict[str, Any]) -> str:
+            return " ".join([t for t in [ev.get("title"), ev.get("snippet"), ev.get("source")] if t])
+
+        subj_toks, obj_toks = _split_relation(claim_context)
+        support = 0
+        contra = 0
+        for ev in all_evidence[:24]:
+            txt_toks = set(_tokens(_evidence_text(ev)))
+            if not txt_toks:
+                continue
+            subj_hit = bool(subj_toks and (set(subj_toks) & txt_toks))
+            obj_hit = bool(obj_toks and (set(obj_toks) & txt_toks))
+            if subj_hit and obj_hit:
+                support += 1
+            elif subj_hit and obj_toks:
+                # mentions subject but not the claimed object → treat as contradiction to the claimed relation
+                contra += 1
+
+        # Apply override rules: prioritize clear majority; else keep LLM
+        if support == 0 and contra > 0:
+            final_verdict = "false"  # keep LLM clarification
+        elif support > contra and (support - contra) >= 1:
+            final_verdict = "true"   # keep LLM clarification
+        elif contra > support and (contra - support) >= 1:
+            final_verdict = "false"  # keep LLM clarification
+        # else keep LLM's verdict/summary
+
         return {
-            "overall_verdict": "uncertain",
-            "overall_summary": "Frames analyzed but no decisive contradiction found.",
+            "overall_verdict": final_verdict,
+            "overall_summary": final_summary,
             "frame_summaries": frame_summaries,
+            "consolidated_sources": final_llm.get("top_sources") or self.image_verifier._top_sources(all_evidence, 3),
         }
 
     async def _upload_frame_cloudinary(self, frame_path: str) -> Optional[str]:

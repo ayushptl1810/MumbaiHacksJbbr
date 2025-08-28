@@ -12,6 +12,21 @@ class Config:
     SERPAPI_BASE_URL: str = "https://serpapi.com/search"
     GEMINI_API_KEY: Optional[str] = os.getenv("GEMINI_API_KEY")
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+    GEMINI_TEMPERATURE: float = float(os.getenv("GEMINI_TEMPERATURE", "0.1"))
+    GEMINI_TOP_P: float = float(os.getenv("GEMINI_TOP_P", "0.8"))
+    GEMINI_MAX_TOKENS: int = int(os.getenv("GEMINI_MAX_TOKENS", "1000000"))
+    # Low-priority (social/UGC) domains to downrank (override via LOW_PRIORITY_DOMAINS)
+    LOW_PRIORITY_DOMAINS: set = set((os.getenv(
+        "LOW_PRIORITY_DOMAINS",
+        ",".join([
+            "twitter.com","www.twitter.com","x.com","www.x.com",
+            "reddit.com","www.reddit.com",
+            "facebook.com","www.facebook.com","m.facebook.com",
+            "instagram.com","www.instagram.com",
+            "tiktok.com","www.tiktok.com",
+            "threads.net","www.threads.net"
+        ])
+    ) or "").split(","))
     # Analysis thresholds (kept configurable to avoid hardcoding)
     CONTEXT_SIM_THRESHOLD: float = float(os.getenv("CONTEXT_SIM_THRESHOLD", "0.6"))
 

@@ -7,3 +7,4 @@ serpapi
 python-dotenv
 python-multipart
 yt-dlp
+google-generativeai

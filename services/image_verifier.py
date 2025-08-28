@@ -1,11 +1,11 @@
 import os
 import tempfile
-from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, List
 import requests
 from PIL import Image, ImageDraw, ImageFont
 import io
 import base64
+import google.generativeai as genai
 # Support multiple known import paths for SerpApi client
 GoogleSearch = None  # type: ignore
 try:
@@ -22,17 +22,7 @@ except Exception:
         except Exception:
             GoogleSearch = None  # client unavailable; will fall back to HTTP
 from config import config
-from dotenv import load_dotenv
 
-load_dotenv()
-
-# Optional DSPy integration (no dependency required). Set USE_DSPY=true to enable if installed.
-HAS_DSPY = False
-try:
-    import dspy as _dspy  # type: ignore
-    HAS_DSPY = True
-except Exception:
-    HAS_DSPY = False
 
 class ImageVerifier:
     def __init__(self, api_key: Optional[str] = None):
@@ -46,11 +36,25 @@ class ImageVerifier:
         if not self.api_key:
             raise ValueError("SERP_API_KEY environment variable or api_key parameter is required")
         
+        # Configure Gemini
+        if config.GEMINI_API_KEY:
+            genai.configure(api_key=config.GEMINI_API_KEY)
+            self.gemini_model = genai.GenerativeModel(
+                config.GEMINI_MODEL,
+                generation_config=genai.types.GenerationConfig(
+                    temperature=config.GEMINI_TEMPERATURE,
+                    top_p=config.GEMINI_TOP_P,
+                    max_output_tokens=config.GEMINI_MAX_TOKENS
+                )
+            )
+        else:
+            self.gemini_model = None
+        
         # SerpApi endpoints
         self.base_url_json = "https://serpapi.com/search.json"  # for GET with image_url
         self.base_url_form = "https://serpapi.com/search"       # for POST form with image_content
         
-    async def verify(self, image_path: Optional[str], claim_context: str, claim_date: str, image_url: Optional[str] = None) -> Dict[str, Any]:
+    async def verify(self, image_path: Optional[str] = None, claim_context: str = "", claim_date: str = "", image_url: Optional[str] = None) -> Dict[str, Any]:
         """
         Verify an image and generate a visual counter-measure if false context is detected
         
@@ -65,11 +69,6 @@ class ImageVerifier:
         try:
             # Perform reverse image search
             print("[verify] start", {"claim_context": claim_context, "claim_date": claim_date, "has_image_path": bool(image_path), "has_image_url": bool(image_url)})
-            if os.getenv("USE_DSPY", "false").lower() == "true":
-                if HAS_DSPY:
-                    print("[verify] dspy_enabled", True)
-                else:
-                    print("[verify] dspy_missing", "Set USE_DSPY=false or install dspy to enable")
             search_results = await self._reverse_image_search(image_path=image_path, image_url=image_url)
             
             if not search_results or (not search_results.get("inline_images") and not search_results.get("image_results")):
@@ -102,18 +101,66 @@ class ImageVerifier:
                 print("[verify] llm_keys", list(llm.keys()))
                 base_verdict = (llm.get("verdict") or "uncertain").lower()
                 relation_verdict = (llm.get("relation_verdict") or base_verdict).lower()
-                # If relation is explicitly false, force overall false
-                verdict = "false" if relation_verdict == "false" else base_verdict
+                # Enforce policy: default to false when the claimed relation isn't supported by evidence.
+                cp = (llm.get("claim_parse") or {})
+                citations = (cp.get("citations") or {})
+                relation_citations = citations.get("relation") or []
+                has_any_evidence = bool(filtered_evidence)
+                relation_supported = bool(relation_citations)
+
+                if relation_verdict == "false":
+                    verdict = "false"
+                elif has_any_evidence and not relation_supported:
+                    # We have evidence but none supports the claimed relation → false
+                    verdict = "false"
+                else:
+                    verdict = base_verdict
                 summary = llm.get("summary") or ""
+                # Enforce reputable domain gating + cross-source agreement
                 sources = llm.get("top_sources") or self._top_sources(filtered_evidence, 3)
+                from urllib.parse import urlparse
+                def is_reputable(url: Optional[str]) -> bool:
+                    try:
+                        net = urlparse(url or "").netloc
+                    except Exception:
+                        net = ""
+                    # Reputable = not low-priority social/UGC domain
+                    return bool(net and (net not in config.LOW_PRIORITY_DOMAINS))
+                reputable_sources = [s for s in (sources or []) if is_reputable(s.get("link"))]
+                # Relation support must come from reputable domains and have >=2 independent domains
+                cp = (llm.get("claim_parse") or {})
+                rel_cits = (cp.get("citations") or {}).get("relation") or []
+                cited_domains = set()
+                for j in rel_cits:
+                    try:
+                        ev = filtered_evidence[int(j)]
+                        net = urlparse(ev.get("link") or "").netloc
+                        if net and (net not in config.LOW_PRIORITY_DOMAINS):
+                            cited_domains.add(net)
+                    except Exception:
+                        pass
+                cross_source_ok = len(cited_domains) >= 2
+                # Stronger relation test: require co-mention already validated (checks[relation_comention])
+                relation_comention_ok = False
+                try:
+                    relation_comention_ok = bool(validator["checks"].get("relation_comention"))
+                except Exception:
+                    relation_comention_ok = False
+                if verdict == "true":
+                    if not (cross_source_ok and relation_comention_ok):
+                        verdict = "uncertain"
+                # If verdict is still not false, ensure at least two reputable sources overall
+                if verdict == "true" and len({urlparse((s.get("link") or "")).netloc for s in reputable_sources}) < 2:
+                    verdict = "uncertain"
                 # Run validator: require citations for all extracted parts and relation co-mention
                 validator, debug_details = self._validate_llm_parse(
                     claim_text=claim_context,
                     evidence=filtered_evidence,
                     llm=llm,
                 )
-                if not validator.get("passed", False):
-                    verdict = "uncertain" if verdict == "true" else verdict
+                # Only downgrade true to uncertain if validator fails; never upgrade false
+                if verdict == "true" and not validator.get("passed", False):
+                    verdict = "uncertain"
                 if verdict == "true":
                     from urllib.parse import urlparse
                     cited_idx = set()
@@ -223,43 +270,42 @@ class ImageVerifier:
                 "summary": f"Error during verification: {str(e)}",
             }
 
+    async def gather_evidence(self, image_path: Optional[str] = None, image_url: Optional[str] = None, claim_context: str = "") -> List[Dict[str, Any]]:
+        """
+        Evidence-only helper: performs reverse image search and returns ranked/filterred evidence
+        without invoking the LLM or producing a verdict.
+        """
+        try:
+            print("[verify] start", {"gather_only": True, "has_image_path": bool(image_path), "has_image_url": bool(image_url)})
+            search_results = await self._reverse_image_search(image_path=image_path, image_url=image_url)
+            if not search_results or (not search_results.get("inline_images") and not search_results.get("image_results")):
+                return []
+            evidence = self._collect_evidence(search_results)
+            filtered = self._rank_and_filter_evidence(evidence, claim_context, top_k=12)
+            return filtered
+        except Exception as e:
+            print(f"[gather_evidence] error: {e}")
+            return []
+
     def _summarize_with_gemini(self, claim_context: str, claim_date: str, analysis: Dict[str, Any], forced_verdict: Optional[str] = None) -> Optional[Dict[str, Any]]:
         try:
-            if not config.GEMINI_API_KEY:
+            if not self.gemini_model:
                 return None
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent?key={config.GEMINI_API_KEY}"
-            headers = {"Content-Type": "application/json"}
+            
             verdict = forced_verdict or analysis.get("verdict", "uncertain")
-            sys_prompt = '''
-You are a fact-checking assistant. Generate a single, concise sentence (no code blocks, no JSON) 
+            prompt = f"""You are a fact-checking assistant. Generate a single, concise sentence (no code blocks, no JSON) 
 that explains the verdict. Mirror the provided verdict exactly (do not change it). 
 If false, mention the most likely real context/time from evidence; if true, confirm briefly; 
 if uncertain, state uncertainty.
-                '''
 
-            content = {
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {"text": sys_prompt},
-                            {"text": f"Claim context: {claim_context}"},
-                            {"text": f"Claim date: {claim_date}"},
-                            {"text": f"Verdict: {verdict}"},
-                            {"text": f"Evidence (condensed): {self._top_sources(analysis.get('evidence', []), 3)}"},
-                        ],
-                    }
-                ]
-            }
-            resp = requests.post(url, json=content, headers=headers, timeout=20)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            try:
-                parts = data["candidates"][0]["content"]["parts"]
-                text = "\n".join([p.get("text", "") for p in parts])
-            except Exception:
-                text = None
+Claim context: {claim_context}
+Claim date: {claim_date}
+Verdict: {verdict}
+Evidence (condensed): {self._top_sources(analysis.get('evidence', []), 3)}"""
+
+            response = self.gemini_model.generate_content(prompt)
+            text = response.text if response.text else None
+            
             return {"model": config.GEMINI_MODEL, "verdict": verdict, "text": text}
         except Exception:
             return None
@@ -307,6 +353,14 @@ if uncertain, state uncertainty.
         scored: List[Tuple[float, int, Dict[str, Any]]] = []
         for i, ev in enumerate(evidence):
             s = self._evidence_score(claim_text, ev)
+            # Downrank social/UGC and YouTube to prefer article pages when checking relations
+            try:
+                from urllib.parse import urlparse
+                net = urlparse((ev.get("link") or "").strip()).netloc
+            except Exception:
+                net = ""
+            if net in config.LOW_PRIORITY_DOMAINS or net in ("youtube.com", "www.youtube.com", "youtu.be"):
+                s *= 0.6
             scored.append((s, i, ev))
         scored.sort(key=lambda x: x[0], reverse=True)
         seen_urls = set()
@@ -350,32 +404,30 @@ if uncertain, state uncertainty.
                                           evidence: List[Dict[str, Any]],
                                           forced_verdict: Optional[str] = None) -> Optional[Dict[str, Any]]:
         try:
-            if not config.GEMINI_API_KEY:
+            if not self.gemini_model:
                 return None
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{config.GEMINI_MODEL}:generateContent?key={config.GEMINI_API_KEY}"
-            headers = {"Content-Type": "application/json"}
-            prompt = '''
-You are a fact-checking assistant. Use the provided evidence items (title, link, date, source, snippet) to evaluate the FULL claim text.
+            
+            prompt = f"""You are a fact-checking assistant. Use the provided evidence items (title, link, date, source, snippet) to evaluate the FULL claim text.
 The claim can include: event/context, place, timeframe, actors/entities, quantities, and relations/attribution. You may use only the provided evidence items.
 Respond STRICTLY as compact JSON with keys:
   - verdict: one of 'true' | 'false' | 'uncertain'
   - relation_verdict: one of 'true' | 'false' | 'uncertain' (whether the stated relation holds)
   - summary: <= 2 sentences, plain text
-  - top_sources: array of up to 3 objects {title, link}
-  - claim_parse: {
+  - top_sources: array of up to 3 objects {{title, link}}
+  - claim_parse: {{
       entities: array of strings,
       roles: array of strings,
-      relation: { predicate: string, subject: string, object: string },
-      timeframe: { year: number|null, month: number|null },
+      relation: {{ predicate: string, subject: string, object: string }},
+      timeframe: {{ year: number|null, month: number|null }},
       location: string|null,
-      citations: {
+      citations: {{
         entities: array of arrays of evidence indices (per entity),
         roles: array of arrays of evidence indices (per role),
         relation: array of evidence indices supporting subject+predicate+object together,
         timeframe: array of evidence indices supporting the timeframe,
         location: array of evidence indices supporting the location
-      }
-    }
+      }}
+    }}
 Rules:
   - verdict 'true' ONLY if evidence supports ALL key parts: event/context, place, timeframe, AND any stated relation.
   - relation_verdict 'false' if the evidence supports a different relation and none supports the claimed relation.
@@ -383,39 +435,75 @@ Rules:
   - 'uncertain' if ANY extracted part in claim_parse has no supporting citations.
   - relation consistency: at least one cited evidence item MUST co-mention subject and object tokens with the predicate.
 Do not include code fences or extra text; return only the JSON object.
-'''
- 
- 
-            user = {
-                "claim_text": claim_context,
-                "claim_date": claim_date,
-                "forced_verdict": forced_verdict,
-                "evidence": evidence,
-            }
-            contents = [{
-                "role": "user",
-                "parts": [{"text": prompt}, {"text": str(user)}]
-            }]
-            # Lower temperature/top_p for determinism
-            generation_config = {"temperature": 0.2, "topP": 0.8}
-            payload = {"contents": contents, "generationConfig": generation_config}
-            print("[gemini] request_meta", {"model": config.GEMINI_MODEL, "temp": generation_config["temperature"], "topP": generation_config["topP"], "parts_count": len(contents[0]["parts"])})
-            resp = requests.post(url, json=payload, headers=headers, timeout=20)
-            if resp.status_code != 200:
-                print("[gemini] http_error", resp.status_code, (resp.text or "")[:180])
+
+Claim text: {claim_context}
+Claim date: {claim_date}
+Forced verdict: {forced_verdict}
+Evidence: {evidence}"""
+
+            print("[gemini] request_meta", {"model": config.GEMINI_MODEL, "temp": config.GEMINI_TEMPERATURE, "topP": config.GEMINI_TOP_P})
+            response = self.gemini_model.generate_content(prompt)
+            
+            if not response.text:
                 return None
-            data = resp.json()
-            try:
-                parts = data["candidates"][0]["content"]["parts"]
-                text = "\n".join([p.get("text", "") for p in parts]).strip()
-                print("[gemini] structured_text_preview", text[:200])
-                parsed = self._extract_json(text)
-                print("[gemini] parsed_json_keys", list(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__)
-                return parsed if isinstance(parsed, dict) else None
-            except Exception:
-                print("[gemini] parse_failed")
+                
+            text = response.text.strip()
+            print("[gemini] structured_text_preview", text[:200])
+            parsed = self._extract_json(text)
+            print("[gemini] parsed_json_keys", list(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__)
+            return parsed if isinstance(parsed, dict) else None
+            
+        except Exception as e:
+            print(f"[gemini] error: {e}")
+            return None
+
+    def _summarize_with_gemini_majority(self, claim_context: str, claim_date: str,
+                                         evidence: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Simpler majority-based prompt: ask Gemini to decide true/false by which side has more supporting
+        evidence; only return uncertain if support is roughly equal/ambiguous.
+        Returns compact JSON: { verdict, clarification, corrected_relation, top_sources }
+        """
+        try:
+            if not self.gemini_model:
                 return None
-        except Exception:
+            prompt = f"""You are a citation-driven fact-checking assistant.
+Given a CLAIM and a list of EVIDENCE items (title, link, date, source, snippet), decide if the CLAIM itself is true or false.
+
+STRICT adjudication rules (apply literally to the CLAIM):
+1) Extract the relation from the CLAIM as:
+   relation: {{ predicate: string, subject: string, object: string }}
+2) Evaluate ONLY the CLAIM's relation. Mentions of a different object (alternative person/role/event/location) are NOT support for the CLAIM.
+3) SUPPORT only when an evidence item explicitly co-mentions the CLAIM's subject AND the CLAIM's object with the predicate in title/snippet (token-level match; paraphrases of those tokens are fine). General marital status or vague wording does NOT count as support if the CLAIM's object is not explicitly present.
+4) CONTRADICTION when evidence explicitly supports a mutually exclusive alternative relation (e.g., same subject + predicate with a different object), or explicitly negates the CLAIM.
+5) Social/UGC links may appear; still judge by content but prefer clearer, explicit co-mentions from any source.
+6) Decision for the CLAIM:
+   - If SUPPORT > CONTRADICTION by a meaningful margin, verdict = "true".
+   - If CONTRADICTION > SUPPORT by a meaningful margin, verdict = "false".
+   - If neither side is clearly stronger or no explicit co-mentions exist, verdict = "uncertain".
+7) Use only the provided EVIDENCE texts; no outside knowledge.
+
+Output strictly as compact JSON with keys (and nothing else):
+  verdict: one of 'true' | 'false' | 'uncertain'
+  clarification: one concise sentence that answers the CLAIM directly. If verdict is 'false' or 'uncertain', state the most supported alternative relation (e.g., "<subject> was not <predicate> <object>. Instead, <subject> <predicate> <alt_object> at <context>."). Avoid hedging like "does not confirm".
+  corrected_relation: {{ predicate: string, subject: string, object: string }} | null
+  top_sources: up to 3 objects {{title, link}}
+
+CLAIM: {claim_context}
+CLAIM_DATE: {claim_date}
+EVIDENCE: {evidence}
+"""
+            print("[gemini] request_meta", {"model": config.GEMINI_MODEL, "temp": config.GEMINI_TEMPERATURE, "topP": config.GEMINI_TOP_P})
+            response = self.gemini_model.generate_content(prompt)
+            if not response.text:
+                return None
+            text = response.text.strip()
+            print("[gemini] structured_text_preview", text[:200])
+            parsed = self._extract_json(text)
+            print("[gemini] parsed_json_keys", list(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception as e:
+            print(f"[gemini] error: {e}")
             return None
 
     def _top_sources(self, evidence: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
@@ -760,153 +848,15 @@ Do not include code fences or extra text; return only the JSON object.
             print(f"Error in reverse image search: {e}")
             return {}
     
-    def _analyze_context(self, search_results: Dict[str, Any], claim_context: str, claim_date: str) -> Dict[str, Any]:
-        """
-        Analyze search results to evaluate claim truthfulness.
-        
-        Args:
-            search_results: Results from reverse image search
-            claim_context: The claimed context
-            claim_date: The claimed date
-            
-        Returns:
-            Analysis dict with verdict ("true"|"false"|"uncertain"), evidence list, and best evidence link/thumbnail
-        """
-        try:
-            evidence: List[Dict[str, Any]] = []
-            claim_year = self._extract_year_from_claim(claim_date)
-            lc_claim_context = (claim_context or "").lower()
-
-            # Consider structured image_results first
-            for res in search_results.get("image_results", []):
-                ev = {
-                    "title": res.get("title"),
-                    "link": res.get("link"),
-                    "source": res.get("source"),
-                    "date": res.get("date"),
-                    "thumbnail": res.get("thumbnail"),
-                    "snippet": res.get("snippet"),
-                }
-                ev["year"] = self._extract_year_from_text(ev.get("date") or ev.get("snippet") or ev.get("title") or "")
-                ev["context_mismatch"] = self._context_mismatch(lc_claim_context, (ev.get("title") or "") + " " + (ev.get("snippet") or ""))
-                evidence.append(ev)
-
-            # Also look at inline_images as fallback
-            for img in search_results.get("inline_images", []):
-                ev = {
-                    "title": img.get("title"),
-                    "source": img.get("source"),
-                    "thumbnail": img.get("thumbnail"),
-                }
-                text = (ev.get("title") or "") + " " + (img.get("snippet") or "")
-                ev["year"] = self._extract_year_from_text(text)
-                ev["context_mismatch"] = self._context_mismatch(lc_claim_context, text)
-                evidence.append(ev)
-
-            # Determine verdict with priority: TRUE support > FALSE contradictions > UNCERTAIN
-            verdict = "uncertain"
-            best = None
-            if evidence:
-                # Build dynamic location terms from evidence and claim tokens to avoid hardcoding
-                lc = lc_claim_context
-                claim_loc_terms = list({
-                    *([lc] if lc else []),
-                    *self._mine_tokens_from_evidence(evidence)
-                })
-
-                # 1) Try to CONFIRM TRUE first
-                true_hits = []
-                for e in evidence:
-                    text = (e.get("title") or "") + " " + (e.get("snippet") or "")
-                    text_lc = text.lower()
-                    year = e.get("year")
-                    mentions_911 = any(k in text_lc for k in self._date_aliases()) if text_lc else False
-                    loc_match = any(term in text_lc for term in claim_loc_terms)
-                    if loc_match and ((claim_year and year == claim_year) or mentions_911):
-                        true_hits.append(e)
-                if true_hits:
-                    verdict = "true"
-                    best = true_hits[0]
-
-                # 2) If not confirmed true, look for contradictions to mark FALSE
-                if verdict != "true":
-                    with_year = [e for e in evidence if e.get("year")]
-                    if claim_year and with_year:
-                        older = sorted([e for e in with_year if e["year"] and e["year"] < claim_year], key=lambda x: x["year"])  # type: ignore
-                        if older:
-                            verdict = "false"
-                            best = older[0]
-                    if verdict == "uncertain":
-                        mismatches = [e for e in evidence if e.get("context_mismatch")]
-                        if mismatches:
-                            verdict = "false"
-                            best = mismatches[0]
-
-            return {
-                "verdict": verdict,
-                "evidence": evidence,
-                "best_evidence_link": (best or {}).get("link"),
-                "best_evidence_thumbnail": (best or {}).get("thumbnail"),
-            }
-        except Exception as e:
-            print(f"Error analyzing context: {e}")
-            return {"verdict": "uncertain", "evidence": []}
+    # Removed: legacy heuristic analyzer (replaced by consolidated LLM pass)
     
-    def _is_different_context(self, image_result: Dict[str, Any], claim_context: str, claim_date: str) -> bool:
-        """
-        Check if an image result represents a different context
-        
-        Args:
-            image_result: Individual image result from search
-            claim_context: The claimed context
-            claim_date: The claimed date
-            
-        Returns:
-            True if different context detected
-        """
-        # This is a simplified heuristic - in production, you'd want more sophisticated analysis
-        # Check title, snippet, and other metadata for context clues
-        
-        title = image_result.get("title", "").lower()
-        snippet = image_result.get("snippet", "").lower()
-        
-        # Look for date indicators that might suggest earlier context
-        date_indicators = ["2019", "2020", "2021", "2022", "2023", "2024"]
-        for date in date_indicators:
-            if date in title or date in snippet:
-                if date < claim_date[-4:]:  # Compare years
-                    return True
-        
-        # Look for location indicators that might suggest different context
-        if claim_context.lower() in ["mumbai", "bombay"]:
-            if any(loc in title or loc in snippet for loc in ["delhi", "bangalore", "chennai", "kolkata"]):
-                return True
-        
-        return False
+    # Removed: legacy heuristic helpers (replaced by consolidated LLM pass)
 
-    def _mine_tokens_from_evidence(self, evidence: List[Dict[str, Any]]) -> List[str]:
-        # Extract frequent proper nouns as soft location/context tokens
-        import re
-        bag: List[str] = []
-        for e in evidence:
-            text = " ".join(filter(None, [e.get("title"), e.get("snippet")]))
-            for m in re.findall(r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?", text):
-                bag.append(m.lower())
-        # Deduplicate and keep short list
-        uniq = []
-        for t in bag:
-            if t not in uniq:
-                uniq.append(t)
-        return uniq[:20]
+    # Removed: legacy token mining helper
 
-    def _date_aliases(self) -> List[str]:
-        # Configurable date markers (can be extended via env in future if needed)
-        return [
-            "9/11", "september 11", "sep 11", "2001 attacks", "2001"
-        ]
+    # Removed: legacy date aliases helper
 
-    def _extract_year_from_claim(self, claim_date: str) -> Optional[int]:
-        return self._extract_year_from_text(claim_date)
+    # Removed: legacy year-from-claim helper
 
     def _extract_year_from_text(self, text: str) -> Optional[int]:
         if not text:
