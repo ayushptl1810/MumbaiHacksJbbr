@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react";
+import { useSearchParams } from "react-router-dom";
 import { getApiBaseUrl } from "../../services/api";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -24,8 +25,24 @@ const ChatbotView = ({
   initialMessages = [],
   onTurnPersist,
 }) => {
+  // Initialize inputValue from URL query parameter if present
+  const getInitialInputValue = () => {
+    if (typeof window !== 'undefined') {
+      const urlParams = new URLSearchParams(window.location.search);
+      const textParam = urlParams.get('text');
+      if (textParam && textParam.trim()) {
+        try {
+          return decodeURIComponent(textParam.trim());
+        } catch (e) {
+          return textParam.trim();
+        }
+      }
+    }
+    return "";
+  };
+
   const [messages, setMessages] = useState([]);
-  const [inputValue, setInputValue] = useState("");
+  const [inputValue, setInputValue] = useState(getInitialInputValue);
   const [isLoading, setIsLoading] = useState(false);
   const [uploadedFiles, setUploadedFiles] = useState([]);
   const fileInputRef = useRef(null);
@@ -38,6 +55,7 @@ const ChatbotView = ({
   const recordingTimerRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
   const dropZoneRef = useRef(null);
+  const [searchParams, setSearchParams] = useSearchParams();
 
   useEffect(() => {
     // Reset messages when session changes
@@ -49,6 +67,18 @@ const ChatbotView = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // Clear the query parameter from URL after component mounts
+  useEffect(() => {
+    if (inputValue && window.location.search.includes('text=')) {
+      // Clear the query parameter from URL after a delay
+      setTimeout(() => {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('text');
+        window.history.replaceState({}, '', url.pathname + url.search);
+      }, 1000);
+    }
+  }, [inputValue]);
 
   useEffect(() => {
     return () => {
