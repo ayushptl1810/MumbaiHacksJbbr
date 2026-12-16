@@ -156,7 +156,7 @@ With the rapid spread of misinformation on social media, there's a critical need
 1. **Clone the repository**
    ```bash
    git clone <repository-url>
-   cd MumbaiHacks
+   cd <repo>/agent
    ```
 
 2. **Install dependencies**
@@ -175,7 +175,7 @@ With the rapid spread of misinformation on social media, there's a critical need
 
 **Complete Pipeline**
 ```bash
-python run_pipeline.py --mode full
+python run_google_agents_pipeline.py
 ```
 
 **Individual Components**

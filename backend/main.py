@@ -42,14 +42,21 @@ logger = logging.getLogger(__name__)
 # Must specify exact origins
 # Chrome extensions make requests from background scripts which bypass CORS,
 # but we include common origins for web frontend access
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://mumbai-hacks-jbbr-u5g4.vercel.app",  # production frontend
+]
+# Override with a comma-separated CORS_ORIGINS env var (see .env.example)
+_cors_origins = [
+    o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()
+] or _DEFAULT_CORS_ORIGINS
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

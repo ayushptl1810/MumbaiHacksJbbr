@@ -22,8 +22,8 @@ from pymongo import MongoClient
 from pymongo.errors import ConnectionFailure, DuplicateKeyError
 import requests
 
-# Add parent directory to path to import the scraper
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Make the sibling scraper module importable no matter where this is run from
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pti_fact_check_scraper import scrape_pti_fact_checks, FactCheckEntry
 
 load_dotenv()
