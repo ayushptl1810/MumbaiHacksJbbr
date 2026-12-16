@@ -5,7 +5,7 @@ import socket
 from urllib.parse import urlparse, urljoin
 from typing import Optional, Tuple
 from bs4 import BeautifulSoup
-from newspaper import Article
+from newspaper import Article, Config
 from readability import Document
 import hashlib
 
@@ -83,7 +83,9 @@ class WebContentScraper:
             return None
 
         try:
-            article = Article(url)
+            cfg = Config()
+            cfg.fetch_images = False  # parse() would otherwise fetch attacker-controlled og:image URLs, bypassing the guard
+            article = Article(url, config=cfg)
             article.download(input_html=html)  # reuse the guarded fetch; never let newspaper re-fetch
             article.parse()
             text = f"Title: {article.title}\n\nContent: {article.text}"
