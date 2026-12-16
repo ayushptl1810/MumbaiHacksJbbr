@@ -3,3 +3,10 @@ agent/.env
 backend/.env 
 __pycache__/ 
 __pycache__/ 
+
+# secrets / junk
+twitter_cookies.json
+x.com_cookies.txt
+youtube_cookies.txt
+__pycache__/
+*.pyc

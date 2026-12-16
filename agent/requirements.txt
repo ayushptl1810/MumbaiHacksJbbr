@@ -3,40 +3,52 @@
 # Note: Some packages may require specific versions for compatibility.
 # If a package can't be found on PyPI, install it from the project's private index or source distribution.
 
-# Google AI SDK for advanced AI capabilities
+# CrewAI for agent orchestration
+#crewai
+#crewai-tools
+
+# Google Gemini LLM backend
 google-generativeai
-google-ai-generativelanguage
-
-
-# Google API auth (used by some Google integrations)
-google-api-python-client
-google-auth
+langchain-google-genai
 
 # Web scraping and content extraction
 beautifulsoup4
 newspaper3k
 readability-lxml
 trafilatura
+playwright
+jmespath
+nested_lookup
+parsel
+scrapfly-sdk[all]
 
 # Reddit API
 praw
 
-# LLM integration
-litellm
-
 # Optional helpers
-python-dotenv
+dotenv
 
 # Core HTTP / parsing
 requests
 feedparser
-
 
 # Databases
 pymongo
 
 # News APIs
 newsapi-python
-  
 
+# ML and data processing
 scikit-learn
+
+# LLM tool
+litellm
+
+#Telegram
+telethon
+
+# Twitter API
+twikit
+
+# SerpAPI for search engine results
+serpapi

@@ -15,6 +15,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from claim_verifier.agents import ClaimVerifierOrchestrator
 from explanation_agent.agents import ExplanationAgent
 from trend_scanner_agent import main_one_scan
+from mongodb_integration import AegisMongoDB
 
 # Configure logging
 logging.basicConfig(
@@ -362,7 +363,7 @@ class GoogleAgentsOrchestrator:
         
         # Configure Google AI
         genai.configure(api_key=self.gemini_api_key)
-        self.model = genai.GenerativeModel('gemini-2.0-flash-exp')
+        self.model = genai.GenerativeModel('gemini-2.5-flash')
         
         # Agent registry
         self.agents = {}
@@ -702,25 +703,54 @@ class OrchestratorAgent:
             # Step 4: Execute explanation generation for misinformation claims
             explanation_results = None
             if verified_claims_for_explanation:
+                logger.info(f"Processing {len(verified_claims_for_explanation)} verified claims for explanation generation")
+                
                 # Extract verification results from the verified claims and filter for misinformation
                 misinformation_claims = []
+                all_verdicts = []
                 
-                for claim in verified_claims_for_explanation:
+                for i, claim in enumerate(verified_claims_for_explanation):
                     verification = claim.get('verification', {})
                     verdict = verification.get('verdict', '').lower()
                     verified = verification.get('verified', True)
                     
+                    # Track all verdicts for analysis
+                    all_verdicts.append(verdict)
+                    
+                    # Log the claim structure for debugging
+                    logger.info(f"Claim {i}: verdict='{verdict}', verified={verified}, claim_text='{claim.get('claim_text', 'Unknown')[:50]}...'")
+                    logger.info(f"  Original claim structure keys: {list(claim.keys())}")
+                    
                     # Include claims that are false, mixed, or unverified (potential misinformation)
                     if verdict in ['false', 'mixed', 'uncertain'] or not verified:
-                        # Restructure the claim for explanation agent
+                        # Restructure the claim for explanation agent - ensure sources are included
+                        # Sources are in verification.sources, not at the top level
+                        claim_sources = verification.get('sources', {})
+                        source_links = claim_sources.get('links', []) if claim_sources else []
+                        source_titles = claim_sources.get('titles', []) if claim_sources else []
+                        
+                        logger.info(f"  Found {len(source_links)} source links and {len(source_titles)} source titles")
+                        
                         misinfo_claim = {
                             'claim_text': claim.get('claim_text', ''),
                             'verification': verification,
+                            'sources': claim_sources,  # Include sources from original verification
                             'source': claim.get('source', ''),
-                            'content_summary': claim.get('content_summary', '')
+                            'content_summary': claim.get('content_summary', ''),
+                            'verified': verified,
+                            'verdict': verdict
                         }
                         misinformation_claims.append(misinfo_claim)
-                        logger.info(f"Including claim for debunk post: {claim.get('claim_text', 'Unknown')[:50]}... (verdict: {verdict})")
+                        logger.info(f"✅ INCLUDING claim for debunk post: {claim.get('claim_text', 'Unknown')[:50]}... (verdict: {verdict})")
+                        logger.info(f"  Sources included: {len(source_links)} links")
+                    else:
+                        logger.info(f"❌ EXCLUDING claim from debunk posts: verdict='{verdict}', verified={verified}")
+                
+                # Log verdict distribution
+                from collections import Counter
+                verdict_counts = Counter(all_verdicts)
+                logger.info(f"Verdict distribution: {dict(verdict_counts)}")
+                logger.info(f"Total claims for debunk posts: {len(misinformation_claims)} out of {len(verified_claims_for_explanation)}")
                 
                 if misinformation_claims:
                     explanation_task = {
@@ -1017,7 +1047,7 @@ class OrchestratorAgent:
             }
     
     def _save_results(self, results: Dict[str, Any]) -> str:
-        """Save Google Agents orchestrator results to file"""
+        """Save Google Agents orchestrator results to file and MongoDB"""
         try:
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             filename = f"google_agents_orchestrator_results_{timestamp}.json"
@@ -1032,10 +1062,57 @@ class OrchestratorAgent:
                 'agents_used': list(self.google_agents.agents.keys()) if self.google_agents and hasattr(self.google_agents, 'agents') else []
             }
             
+            # Save to JSON file (existing functionality)
             with open(filepath, 'w', encoding='utf-8') as f:
                 json.dump(results, f, indent=2, ensure_ascii=False)
             
             logger.info(f"Google Agents results saved to: {filepath}")
+            
+            # Save to MongoDB
+            try:
+                logger.info("Saving results to MongoDB...")
+                mongo = AegisMongoDB()
+                
+                # Extract debunk posts from results
+                debunk_posts = results.get('debunk_posts', [])
+                workflow_id = results.get('google_agents_workflow', {}).get('workflow_id', self.session_id)
+                
+                if debunk_posts:
+                    mongo_result = mongo.store_debunk_posts(debunk_posts, workflow_id)
+                    if mongo_result['success']:
+                        logger.info(f"✅ Successfully stored {mongo_result['stored_count']} debunk posts to MongoDB")
+                        results['mongodb_storage'] = {
+                            'success': True,
+                            'stored_posts': mongo_result['stored_count'],
+                            'skipped_posts': mongo_result['skipped_count'],
+                            'pipeline_run_id': workflow_id
+                        }
+                    else:
+                        logger.error(f"❌ Failed to store debunk posts to MongoDB: {mongo_result.get('error', 'Unknown error')}")
+                        results['mongodb_storage'] = {
+                            'success': False,
+                            'error': mongo_result.get('error', 'Unknown error')
+                        }
+                else:
+                    logger.info("No debunk posts found in results - skipping MongoDB storage")
+                    results['mongodb_storage'] = {
+                        'success': True,
+                        'message': 'No debunk posts to store'
+                    }
+                
+                mongo.close()
+                
+            except Exception as mongo_error:
+                logger.error(f"❌ MongoDB storage failed: {mongo_error}")
+                results['mongodb_storage'] = {
+                    'success': False,
+                    'error': str(mongo_error)
+                }
+            
+            # Update the JSON file with MongoDB storage info
+            with open(filepath, 'w', encoding='utf-8') as f:
+                json.dump(results, f, indent=2, ensure_ascii=False)
+            
             return filepath
             
         except Exception as e:
@@ -1145,6 +1222,18 @@ async def run_google_agents_orchestrator():
         }
         
         print(json.dumps(output_json, indent=2, ensure_ascii=False))
+        
+        # Show MongoDB storage status
+        mongodb_storage = result.get('mongodb_storage', {})
+        if mongodb_storage.get('success'):
+            if 'stored_posts' in mongodb_storage:
+                print(f"\n💾 MongoDB Storage: Successfully stored {mongodb_storage['stored_posts']} debunk posts")
+                if mongodb_storage.get('skipped_posts', 0) > 0:
+                    print(f"   Skipped {mongodb_storage['skipped_posts']} duplicate posts")
+            else:
+                print(f"\n💾 MongoDB Storage: {mongodb_storage.get('message', 'Completed successfully')}")
+        else:
+            print(f"\n❌ MongoDB Storage Failed: {mongodb_storage.get('error', 'Unknown error')}")
         
         print(f"\n💾 Detailed Google Agents results saved to: {result.get('result_file', 'N/A')}")
         
