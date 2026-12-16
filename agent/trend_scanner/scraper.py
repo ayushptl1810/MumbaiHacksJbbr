@@ -1,6 +1,8 @@
 import requests
 import logging
-from urllib.parse import urlparse
+import ipaddress
+import socket
+from urllib.parse import urlparse, urljoin
 from typing import Optional, Tuple
 from bs4 import BeautifulSoup
 from newspaper import Article
@@ -19,6 +21,35 @@ class WebContentScraper:
         self.timeout = 10
         self.max_content_length = 10000
 
+    def _is_safe_url(self, url: str) -> bool:
+        """SSRF guard: http(s) only, and every resolved IP must be public."""
+        try:
+            p = urlparse(url)
+            if p.scheme not in ('http', 'https') or not p.hostname:
+                return False
+            port = p.port or (443 if p.scheme == 'https' else 80)
+            infos = socket.getaddrinfo(p.hostname, port, proto=socket.IPPROTO_TCP)
+            # is_global is False for private, loopback, link-local and reserved ranges
+            return bool(infos) and all(
+                ipaddress.ip_address(i[4][0].split('%')[0]).is_global for i in infos
+            )
+        except (ValueError, OSError):
+            return False
+
+    def _safe_request(self, method: str, url: str, timeout: float, max_redirects: int = 5):
+        """Fetch url, re-validating every redirect hop against the SSRF guard."""
+        # ponytail: DNS is resolved here and again by requests, so a rebinding
+        # attacker could still slip through; pin the IP or use an egress proxy if needed.
+        for _ in range(max_redirects + 1):
+            if not self._is_safe_url(url):
+                raise ValueError(f"blocked unsafe URL: {url}")
+            resp = self.session.request(method, url, timeout=timeout, allow_redirects=False)
+            if resp.is_redirect and resp.headers.get('Location'):
+                url = urljoin(url, resp.headers['Location'])
+                continue
+            return resp
+        raise ValueError("too many redirects")
+
     def is_scrapeable_url(self, url: str) -> bool:
         if not url or not isinstance(url, str):
             return False
@@ -35,7 +66,7 @@ class WebContentScraper:
 
     def scrape_with_trafilatura(self, url: str) -> Optional[str]:
         try:
-            head = self.session.head(url, timeout=5, allow_redirects=True)
+            head = self._safe_request('HEAD', url, timeout=5)
             ctype = head.headers.get('Content-Type', '').lower()
             if ctype and not any(t in ctype for t in ('html', 'text', 'xml')):
                 logger.debug(f"Skip non-HTML content-type: {ctype} for {url}")
@@ -44,7 +75,7 @@ class WebContentScraper:
             pass
 
         try:
-            resp = self.session.get(url, timeout=self.timeout)
+            resp = self._safe_request('GET', url, timeout=self.timeout)
             resp.raise_for_status()
             html = resp.text
         except Exception as e:
@@ -53,7 +84,7 @@ class WebContentScraper:
 
         try:
             article = Article(url)
-            article.download()
+            article.download(input_html=html)  # reuse the guarded fetch; never let newspaper re-fetch
             article.parse()
             text = f"Title: {article.title}\n\nContent: {article.text}"
             if text and len(text.strip()) > 200:

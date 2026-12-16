@@ -306,28 +306,28 @@ class ThreadsScraper:
                 is_threads = 'thread_items' in hidden_dataset
                 
                 if not is_profile and not is_threads:
-                        continue
+                    continue
+                
+                try:
+                    data = json.loads(hidden_dataset)
                     
-                    try:
-                        data = json.loads(hidden_dataset)
-                        
-                        if is_profile:
-                            user_data = nested_lookup('user', data)
-                            if user_data:
-                                parsed['user'] = parse_profile(user_data[0])
-                        
-                        if is_threads and include_threads:
-                            thread_items = nested_lookup('thread_items', data)
-                            if thread_items:
-                                threads = [parse_thread(t) for thread in thread_items for t in thread]
-                                parsed['threads'].extend(threads)
-                        
-                    except json.JSONDecodeError as e:
-                        logger.error(f"Failed to decode JSON in profile: {e}")
-                        continue
-                    except Exception as e:
-                        logger.error(f"Error parsing profile data: {e}")
-                        continue
+                    if is_profile:
+                        user_data = nested_lookup('user', data)
+                        if user_data:
+                            parsed['user'] = parse_profile(user_data[0])
+                    
+                    if is_threads and include_threads:
+                        thread_items = nested_lookup('thread_items', data)
+                        if thread_items:
+                            threads = [parse_thread(t) for thread in thread_items for t in thread]
+                            parsed['threads'].extend(threads)
+                    
+                except json.JSONDecodeError as e:
+                    logger.error(f"Failed to decode JSON in profile: {e}")
+                    continue
+                except Exception as e:
+                    logger.error(f"Error parsing profile data: {e}")
+                    continue
                 
                 # Cache result
                 if self.cache_enabled and cache_key and (parsed['user'] or parsed['threads']):
